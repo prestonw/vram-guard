@@ -43,6 +43,11 @@ var foregroundTracker = &ForegroundTracker{
 
 // getForegroundApp returns the PID and name of the frontmost application.
 // Uses lsappinfo (no root required) as the primary source.
+//
+// lsappinfo front output format:
+//   ASN:0x0-48048:
+//   ---
+//   "pid"=563
 func (ft *ForegroundTracker) getForegroundApp() (int, string) {
 	now := time.Now()
 	ft.mu.Lock()
@@ -56,34 +61,44 @@ func (ft *ForegroundTracker) getForegroundApp() (int, string) {
 	if err != nil {
 		return 0, ""
 	}
-	// Output looks like: "FrontApp: \"Firefox\"" or "FrontApp: \"com.mozilla.firefox\""
-	text := strings.TrimSpace(string(out))
-	if !strings.HasPrefix(text, "FrontApp:") {
-		return 0, ""
-	}
-	name := strings.TrimPrefix(text, "FrontApp:")
-	name = strings.Trim(name, " \"")
-	// Now get the PID for this app
-	pidOut, err := exec.Command("lsappinfo", "info", "-app", name, "pid").Output()
-	if err != nil {
-		return 0, name
-	}
-	pidText := strings.TrimSpace(string(pidOut))
-	// Format: "pid=\"1234\""
-	if strings.HasPrefix(pidText, "pid=\"") {
-		pidStr := strings.TrimPrefix(pidText, "pid=\"")
-		pidStr = strings.TrimSuffix(pidStr, "\"")
-		pid, err := strconv.Atoi(pidStr)
-		if err == nil {
-			ft.mu.Lock()
-			ft.currentPID = pid
-			ft.currentName = name
-			ft.lastCheck = now
-			ft.mu.Unlock()
-			return pid, name
+
+	// Parse PID from "pid"=563 line
+	text := string(out)
+	pid := 0
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, `"pid"=`) {
+			pidStr := strings.TrimPrefix(line, `"pid"=`)
+			pidStr = strings.Trim(pidStr, `" `)
+			pid, _ = strconv.Atoi(pidStr)
+			break
 		}
 	}
-	return 0, name
+	if pid == 0 {
+		return 0, ""
+	}
+
+	// Get app name from lsappinfo info -pid
+	pidOut, err := exec.Command("lsappinfo", "info", "-pid", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return pid, ""
+	}
+	pidText := strings.TrimSpace(string(pidOut))
+	// Output starts with: "Firefox" ASN:0x0-1a01a:
+	name := ""
+	if strings.HasPrefix(pidText, `"`) {
+		end := strings.Index(pidText[1:], `"`)
+		if end > 0 {
+			name = pidText[1 : end+1]
+		}
+	}
+
+	ft.mu.Lock()
+	ft.currentPID = pid
+	ft.currentName = name
+	ft.lastCheck = now
+	ft.mu.Unlock()
+	return pid, name
 }
 
 // getTopProcesses returns the top n user processes by RSS.
