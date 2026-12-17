@@ -68,6 +68,9 @@ func onReady() {
 
 	// Auto-kill — opt-in, kills top VRAM consumer at 95%
 	mAutoKill := systray.AddMenuItem(autoKillLabel(), "Opt-in: auto-kill top consumer when VRAM >= 95%")
+
+	// RAM disk — cache volatile data in system RAM to speed up SSD access
+	mRamDisk := systray.AddMenuItem(ramDiskStateLabel(), "Create or remove a 2 GB RAM disk for volatile caches")
 	systray.AddSeparator()
 
 	mInfo := systray.AddMenuItem("GPU Details...", "Show VRAM breakdown in a dialog")
@@ -93,11 +96,17 @@ func onReady() {
 	// Start foreground tracking goroutine
 	go foregroundTrackLoop(mForeground)
 
+	// Detect existing RAM disk state on launch
+	if ramDiskMounted() {
+		ramDiskState = RamDiskOn
+		mRamDisk.SetTitle(ramDiskStateLabel())
+	}
+
 	// Start main poll loop
-	go pollLoop(mStats, procItems, mForeground, mAutoKill)
+	go pollLoop(mStats, procItems, mForeground, mAutoKill, mRamDisk)
 
 	// Start click handler
-	go handleClicks(procItems, mSleep, mReload, mRestart, mAutoRelief, mAutoKill, mInfo, mDebugOn, mDebugLog, mDebugOff, mAbout, mLoginItem, mUninstall, mQuit)
+	go handleClicks(procItems, mSleep, mReload, mRestart, mAutoRelief, mAutoKill, mRamDisk, mInfo, mDebugOn, mDebugLog, mDebugOff, mAbout, mLoginItem, mUninstall, mQuit)
 }
 
 // foregroundTrackLoop polls the frontmost app every 2 seconds and updates the menu.
@@ -130,7 +139,7 @@ func foregroundTrackLoop(mForeground *systray.MenuItem) {
 	}
 }
 
-func pollLoop(mStats *systray.MenuItem, procItems []*systray.MenuItem, mForeground *systray.MenuItem, mAutoKill *systray.MenuItem) {
+func pollLoop(mStats *systray.MenuItem, procItems []*systray.MenuItem, mForeground *systray.MenuItem, mAutoKill *systray.MenuItem, mRamDisk *systray.MenuItem) {
 	update := func() {
 		stats, err := getVRAMStats()
 		if err != nil {
@@ -164,6 +173,8 @@ func pollLoop(mStats *systray.MenuItem, procItems []*systray.MenuItem, mForegrou
 			}
 			checkAutoRelief(stats.Percent, topProc)
 
+			// Update RAM disk menu label to reflect current mount state
+			mRamDisk.SetTitle(ramDiskStateLabel())
 			// Update auto-kill menu label if state changed
 			mAutoKill.SetTitle(autoKillLabel())
 
@@ -192,7 +203,7 @@ func pollLoop(mStats *systray.MenuItem, procItems []*systray.MenuItem, mForegrou
 	}
 }
 
-func handleClicks(procItems []*systray.MenuItem, mSleep, mReload, mRestart, mAutoRelief, mAutoKill, mInfo, mDebugOn, mDebugLog, mDebugOff, mAbout, mLoginItem, mUninstall, mQuit *systray.MenuItem) {
+func handleClicks(procItems []*systray.MenuItem, mSleep, mReload, mRestart, mAutoRelief, mAutoKill, mRamDisk, mInfo, mDebugOn, mDebugLog, mDebugOff, mAbout, mLoginItem, mUninstall, mQuit *systray.MenuItem) {
 	for {
 		select {
 		case <-procItems[0].ClickedCh:
@@ -221,6 +232,21 @@ func handleClicks(procItems []*systray.MenuItem, mSleep, mReload, mRestart, mAut
 				state = "on"
 			}
 			go osNotify("VRAM Guard", "Auto-Kill Top Consumer: "+state)
+		case <-mRamDisk.ClickedCh:
+			if ramDiskMounted() {
+				if err := removeRamDisk(); err != nil {
+					osNotify("VRAM Guard", "RAM disk remove failed: "+err.Error())
+				} else {
+					osNotify("VRAM Guard", "RAM disk removed — caches restored to disk")
+				}
+			} else {
+				if err := createRamDisk(); err != nil {
+					osNotify("VRAM Guard", "RAM disk create failed: "+err.Error())
+				} else {
+					osNotify("VRAM Guard", "RAM disk created — caches moved to system RAM")
+				}
+			}
+			mRamDisk.SetTitle(ramDiskStateLabel())
 		case <-mInfo.ClickedCh:
 			showGPUInfo()
 		case <-mDebugOn.ClickedCh:
