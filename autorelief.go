@@ -103,9 +103,37 @@ func autoKillLabel() string {
 	return "Auto-Kill Top Consumer: Off"
 }
 
-// toggleAutoKill flips the opt-in auto-kill flag.
+// autoKillPrefPath returns the path to the persisted auto-kill preference.
+func autoKillPrefPath() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, "Library", "Application Support", "VRAMGuard", "autokill")
+}
+
+// loadAutoKillEnabled reads the persisted auto-kill preference from disk.
+// Returns false if the file is missing or invalid.
+func loadAutoKillEnabled() bool {
+	data, err := os.ReadFile(autoKillPrefPath())
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(data)) == "1"
+}
+
+// saveAutoKillEnabled persists the current auto-kill preference to disk.
+func saveAutoKillEnabled(enabled bool) {
+	dir := filepath.Dir(autoKillPrefPath())
+	_ = os.MkdirAll(dir, 0755)
+	if enabled {
+		_ = os.WriteFile(autoKillPrefPath(), []byte("1"), 0644)
+	} else {
+		_ = os.WriteFile(autoKillPrefPath(), []byte("0"), 0644)
+	}
+}
+
+// toggleAutoKill flips the opt-in auto-kill flag and persists it.
 func toggleAutoKill() {
 	arKillEnabled = !arKillEnabled
+	saveAutoKillEnabled(arKillEnabled)
 	dbgf("autoKill → %v", arKillEnabled)
 }
 

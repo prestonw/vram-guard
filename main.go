@@ -64,6 +64,9 @@ func onReady() {
 	// Auto-relief — restore persisted mode, click to cycle through modes
 	restoredMode := loadAutoReliefMode()
 	autoReliefModeVal.Store(int32(restoredMode))
+
+	// Restore persisted auto-kill state
+	arKillEnabled = loadAutoKillEnabled()
 	mAutoRelief := systray.AddMenuItem(autoReliefLabel(restoredMode), "Click to cycle: Off → Gentle → Moderate → Aggressive")
 
 	// Auto-kill — opt-in, kills top VRAM consumer at 95%
