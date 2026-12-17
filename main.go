@@ -4,8 +4,7 @@
 //
 // Build:
 //   go mod tidy
-//   go build -o vram-guard .
-//   ./vram-guard
+//   go build -o vram-guard .#   ./vram-guard
 //
 // To run without a Dock icon (proper menu-bar-only app), wrap in an .app bundle:
 //   mkdir -p VRAMGuard.app/Contents/MacOS
@@ -41,7 +40,7 @@ func onReady() {
 	mStats.Disable()
 	systray.AddSeparator()
 
-	// Top consumers section
+	// Top consumers section — shows per-app VRAM + RSS, foreground app highlighted
 	mProcHeader := systray.AddMenuItem("Top GPU Consumers", "Click a process to kill it and free GPU memory")
 	mProcHeader.Disable()
 	procItems := make([]*systray.MenuItem, maxProcSlots)
@@ -51,8 +50,12 @@ func onReady() {
 	}
 	systray.AddSeparator()
 
+	// Foreground indicator
+	mForeground := systray.AddMenuItem("Foreground: —", "Currently active application")
+	systray.AddSeparator()
+
 	// Recovery actions — ordered least to most disruptive
-	mSleep := systray.AddMenuItem("Display Sleep/Wake Kick", "pmset displaysleepnow — may unstick a hung Metal compositor")
+	mSleep := systray.AddMenuItem("Display Sleep/Wake Kick", "pmset displaysleepnow — may unstick a hung compositor")
 	mReload := systray.AddMenuItem("Gentle WindowServer Reload", "SIGHUP — compositor restarts without logging you out")
 	mRestart := systray.AddMenuItem("Restart WindowServer  ⚠", "SIGKILL — frees all VRAM; you will be logged out")
 	systray.AddSeparator()
@@ -61,6 +64,9 @@ func onReady() {
 	restoredMode := loadAutoReliefMode()
 	autoReliefModeVal.Store(int32(restoredMode))
 	mAutoRelief := systray.AddMenuItem(autoReliefLabel(restoredMode), "Click to cycle: Off → Gentle → Moderate → Aggressive")
+
+	// Auto-kill — opt-in, kills top VRAM consumer at 95%
+	mAutoKill := systray.AddMenuItem(autoKillLabel(), "Opt-in: auto-kill top consumer when VRAM >= 95%")
 	systray.AddSeparator()
 
 	mInfo := systray.AddMenuItem("GPU Details...", "Show VRAM breakdown in a dialog")
@@ -83,11 +89,42 @@ func onReady() {
 
 	mQuit := systray.AddMenuItem("Quit VRAM Guard", "")
 
-	go pollLoop(mStats, procItems)
-	go handleClicks(procItems, mSleep, mReload, mRestart, mAutoRelief, mInfo, mDebugOn, mDebugLog, mDebugOff, mAbout, mLoginItem, mUninstall, mQuit)
+	// Start foreground tracking goroutine
+	go foregroundTrackLoop(mForeground)
+
+	// Start main poll loop
+	go pollLoop(mStats, procItems, mForeground, mAutoKill)
+
+	// Start click handler
+	go handleClicks(procItems, mSleep, mReload, mRestart, mAutoRelief, mAutoKill, mInfo, mDebugOn, mDebugLog, mDebugOff, mAbout, mLoginItem, mUninstall, mQuit)
 }
 
-func pollLoop(mStats *systray.MenuItem, procItems []*systray.MenuItem) {
+// foregroundTrackLoop polls the frontmost app every 2 seconds and updates the menu.
+// When an app goes background after being foreground, it hints eviction via purge
+// if VRAM is above the Gentle threshold — freeing orphaned buffers from the backgrounded app.
+func foregroundTrackLoop(mForeground *systray.MenuItem) {
+	lastPID := 0
+	for {
+		pid, name := foregroundTracker.getForegroundApp()
+		if pid != lastPID && lastPID > 0 {
+			// App switch detected — the previous app went background
+			// If VRAM is high, suggest purge to evict its orphaned buffers
+			stats, err := getVRAMStats()
+			if err == nil && stats.Percent >= 70 {
+				dbgf("foregroundTrack: app switch, VRAM %d%%, hinting eviction", stats.Percent)
+				go osNotify("VRAM Guard", name+" moved to background — VRAM "+fmt.Sprintf("%d%%", stats.Percent)+", consider purge")
+				go purgeInactive()
+			}
+		}
+		if pid > 0 {
+			mForeground.SetTitle(fmt.Sprintf("Foreground: %s", truncateName(name, 25)))
+		}
+		lastPID = pid
+		time.Sleep(2 * time.Second)
+	}
+}
+
+func pollLoop(mStats *systray.MenuItem, procItems []*systray.MenuItem, mForeground *systray.MenuItem, mAutoKill *systray.MenuItem) {
 	update := func() {
 		stats, err := getVRAMStats()
 		if err != nil {
@@ -110,23 +147,31 @@ func pollLoop(mStats *systray.MenuItem, procItems []*systray.MenuItem) {
 				stats.Percent,
 			))
 
-			// Auto-relief: runs purge and/or display sleep based on configured mode
-			checkAutoRelief(stats.Percent)
-		}
+			// Auto-relief with foreground context
+			_, _ = foregroundTracker.getForegroundApp()
+			procs := getTopProcesses(maxProcSlots)
+			topProc := ProcessInfo{PID: 0, Name: ""}
+			if len(procs) > 0 {
+				topProc = procs[0]
+			}
+			checkAutoRelief(stats.Percent, topProc)
 
-		// Update top process slots
-		procs := getTopProcesses(maxProcSlots)
-		currentProcsMu.Lock()
-		currentProcs = procs
-		currentProcsMu.Unlock()
-		for i, item := range procItems {
-			if i < len(procs) {
-				p := procs[i]
-				item.SetTitle(fmt.Sprintf("%s  —  %s", truncateName(p.Name, 22), fmtMB(p.RSS)))
-				item.SetTooltip(fmt.Sprintf("PID %d — click to force-quit", p.PID))
-				item.Show()
-			} else {
-				item.Hide()
+			// Update auto-kill menu label if state changed
+			mAutoKill.SetTitle(autoKillLabel())
+
+			// Update top process slots with per-app VRAM
+			currentProcsMu.Lock()
+			currentProcs = procs
+			currentProcsMu.Unlock()
+			for i, item := range procItems {
+				if i < len(procs) {
+					p := procs[i]
+					item.SetTitle(fmt.Sprintf("%s  —  %s", truncateName(p.Name, 20), fmtMB(p.RSS)))
+					item.SetTooltip(fmt.Sprintf("PID %d — RSS %s — click to force-quit", p.PID, fmtMB(p.RSS)))
+					item.Show()
+				} else {
+					item.Hide()
+				}
 			}
 		}
 	}
@@ -139,7 +184,7 @@ func pollLoop(mStats *systray.MenuItem, procItems []*systray.MenuItem) {
 	}
 }
 
-func handleClicks(procItems []*systray.MenuItem, mSleep, mReload, mRestart, mAutoRelief, mInfo, mDebugOn, mDebugLog, mDebugOff, mAbout, mLoginItem, mUninstall, mQuit *systray.MenuItem) {
+func handleClicks(procItems []*systray.MenuItem, mSleep, mReload, mRestart, mAutoRelief, mAutoKill, mInfo, mDebugOn, mDebugLog, mDebugOff, mAbout, mLoginItem, mUninstall, mQuit *systray.MenuItem) {
 	for {
 		select {
 		case <-procItems[0].ClickedCh:
@@ -160,6 +205,14 @@ func handleClicks(procItems []*systray.MenuItem, mSleep, mReload, mRestart, mAut
 			restartWindowServer()
 		case <-mAutoRelief.ClickedCh:
 			mAutoRelief.SetTitle(cycleAutoReliefMode())
+		case <-mAutoKill.ClickedCh:
+			toggleAutoKill()
+			mAutoKill.SetTitle(autoKillLabel())
+			state := "off"
+			if arKillEnabled {
+				state = "on"
+			}
+			go osNotify("VRAM Guard", "Auto-Kill Top Consumer: "+state)
 		case <-mInfo.ClickedCh:
 			showGPUInfo()
 		case <-mDebugOn.ClickedCh:

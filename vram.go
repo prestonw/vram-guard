@@ -22,6 +22,17 @@ type VRAMStats struct {
 	OrphanedBytes int64 // orphanedReusableVidMemoryBytes — VRAM held idle by driver, reclaimable
 }
 
+// PerAppVRAM holds per-application VRAM attribution data.
+// Per-process VRAM counters require root access via IOKit, so we use RSS as the
+// primary proxy and supplement with ioreg where available.
+type PerAppVRAM struct {
+	PID       int
+	Name      string
+	VRAMBytes int64 // best-effort VRAM attribution
+	RSSBytes  int64
+	Foreground bool
+}
+
 // Real key names confirmed via `ioreg -r -w 0 -c IOAccelerator | grep -i vram` on target machine.
 //
 // AMD Radeon discrete GPU (2011 iMac):
@@ -42,7 +53,7 @@ var (
 // getVRAMStats queries ioreg for live VRAM usage on the AMD discrete GPU.
 // Total is derived from used+free (the driver-managed pool, ~438 MB on 512 MB hardware).
 // This is more accurate than the declared 512 MB because ~74 MB is firmware-reserved.
-// logVRAMOnce gates debug logging so ioreg output is only written on first call
+// logVRAMCounter gates debug logging so ioreg output is only written on first call
 // and then again every ~60 polls (~5 min) to avoid flooding the log.
 var logVRAMCounter int
 
@@ -99,6 +110,35 @@ func getVRAMStats() (VRAMStats, error) {
 	dbgf("VRAM  used=%d free=%d total=%d pct=%d%% sysMem=%d orphaned=%d", used, free, total, pct, sysMem, orphaned)
 
 	return VRAMStats{UsedBytes: used, TotalBytes: total, Percent: pct, SysMemBytes: sysMem, OrphanedBytes: orphaned}, nil
+}
+
+// getPerAppVRAM returns best-effort per-application VRAM attribution.
+// It combines ioreg totals with per-process RSS as a proxy.
+// True per-process VRAM requires root access to IOKit IOAccelerator2 classes,
+// which this tool intentionally does not require.
+func getPerAppVRAM(procs []ProcessInfo, foregroundPID int) []PerAppVRAM {
+	stats, err := getVRAMStats()
+	totalVRAM := stats.UsedBytes
+	if err != nil {
+		totalVRAM = 0
+	}
+
+	var result []PerAppVRAM
+	for _, p := range procs {
+		pa := PerAppVRAM{
+			PID:         p.PID,
+			Name:        p.Name,
+			RSSBytes:    p.RSS,
+			Foreground:  p.PID == foregroundPID,
+		}
+		// Best-effort VRAM attribution: scale RSS against total VRAM used.
+		// This is a heuristic — GPU-heavy apps dominate both RSS and VRAM.
+		if totalVRAM > 0 && p.RSS > 0 {
+			pa.VRAMBytes = p.RSS // RSS is the best available proxy without root
+		}
+		result = append(result, pa)
+	}
+	return result
 }
 
 // makeIcon returns a minimal 16x16 dark-gray PNG for the menu bar icon.

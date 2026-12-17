@@ -25,9 +25,9 @@ type AutoReliefMode int32
 
 const (
 	AutoReliefOff        AutoReliefMode = iota // no automatic actions
-	AutoReliefGentle                           // purge when VRAM > 80%
-	AutoReliefModerate                         // purge > 75%; sleep kick > 88%
-	AutoReliefAggressive                       // purge > 70%; sleep kick > 80%
+	AutoReliefGentle                           // purge when VRAM > 70%
+	AutoReliefModerate                         // purge > 65%; sleep kick > 80%
+	AutoReliefAggressive                       // purge > 60%; sleep kick > 75%
 )
 
 var autoReliefModeVal atomic.Int32 // read by pollLoop, written by click handler
@@ -38,6 +38,8 @@ var (
 	arConsecSleep int
 	arLastPurge   time.Time
 	arLastSleep   time.Time
+	arLastNotify  time.Time // last VRAM pressure notification
+	arKillEnabled bool      // opt-in: automatically kill top VRAM consumer at 95%
 )
 
 func autoReliefPrefPath() string {
@@ -83,19 +85,33 @@ func cycleAutoReliefMode() string {
 func autoReliefLabel(m AutoReliefMode) string {
 	switch m {
 	case AutoReliefGentle:
-		return "Auto-Relief: Gentle  (purge >80%)"
+		return "Auto-Relief: Gentle  (purge >70%)"
 	case AutoReliefModerate:
-		return "Auto-Relief: Moderate  (purge >75%, sleep >88%)"
+		return "Auto-Relief: Moderate  (purge >65%, sleep >80%)"
 	case AutoReliefAggressive:
-		return "Auto-Relief: Aggressive  (purge >70%, sleep >80%)"
+		return "Auto-Relief: Aggressive  (purge >60%, sleep >75%)"
 	default:
 		return "Auto-Relief: Off"
 	}
 }
 
+// autoKillLabel returns the menu title reflecting the opt-in auto-kill state.
+func autoKillLabel() string {
+	if arKillEnabled {
+		return "Auto-Kill Top Consumer: On  ⚠"
+	}
+	return "Auto-Kill Top Consumer: Off"
+}
+
+// toggleAutoKill flips the opt-in auto-kill flag.
+func toggleAutoKill() {
+	arKillEnabled = !arKillEnabled
+	dbgf("autoKill → %v", arKillEnabled)
+}
+
 // checkAutoRelief is called once per poll tick from pollLoop.
 // It fires non-disruptive recovery actions automatically based on the configured mode.
-func checkAutoRelief(pct int) {
+func checkAutoRelief(pct int, topProc ProcessInfo) {
 	mode := currentAutoReliefMode()
 	if mode == AutoReliefOff {
 		arConsecPurge = 0
@@ -106,14 +122,14 @@ func checkAutoRelief(pct int) {
 	var purgeThresh, sleepThresh int
 	switch mode {
 	case AutoReliefGentle:
-		purgeThresh = 80
+		purgeThresh = 70
 		sleepThresh = 0 // no auto sleep in gentle mode
 	case AutoReliefModerate:
-		purgeThresh = 75
-		sleepThresh = 88
-	case AutoReliefAggressive:
-		purgeThresh = 70
+		purgeThresh = 65
 		sleepThresh = 80
+	case AutoReliefAggressive:
+		purgeThresh = 60
+		sleepThresh = 75
 	}
 
 	// Count consecutive polls above each threshold
@@ -128,18 +144,35 @@ func checkAutoRelief(pct int) {
 		arConsecSleep = 0
 	}
 
+	// VRAM pressure notifications — fire once per threshold crossing, max once per minute
 	now := time.Now()
+	if pct >= 90 && now.Sub(arLastNotify) > time.Minute {
+		arLastNotify = now
+		dbgf("autoRelief: VRAM pressure notification (VRAM %d%%)", pct)
+		go osNotify("VRAM Guard", "VRAM critical: "+strconv.Itoa(pct)+"% used — consider quitting GPU-heavy apps")
+	} else if pct >= 75 && pct < 90 && now.Sub(arLastNotify) > time.Minute {
+		arLastNotify = now
+		dbgf("autoRelief: VRAM pressure notification (VRAM %d%%)", pct)
+		go osNotify("VRAM Guard", "VRAM high: "+strconv.Itoa(pct)+"% used — top consumer: "+topProc.Name)
+	}
 
-	// Purge: trigger after 2 consecutive polls (10 s), cooldown 2 min
-	if arConsecPurge >= 2 && now.Sub(arLastPurge) > 2*time.Minute {
+	// Opt-in auto-kill: if VRAM is critical (>=95%) and enabled, kill the top consumer
+	if arKillEnabled && pct >= 95 && topProc.PID > 0 && topProc.PID != os.Getpid() {
+		dbgf("autoRelief: auto-killing top consumer %s (PID %d, VRAM %d%%)", topProc.Name, topProc.PID, pct)
+		go confirmAndKill(topProc.PID, topProc.Name+" (auto-kill)")
+		return // don't also purge this cycle
+	}
+
+	// Purge: trigger after 2 consecutive polls (10 s), cooldown 90 s
+	if arConsecPurge >= 2 && now.Sub(arLastPurge) > 90*time.Second {
 		arLastPurge = now
 		arConsecPurge = 0
 		dbgf("autoRelief: purging inactive memory (VRAM %d%%)", pct)
 		go purgeInactive()
 	}
 
-	// Display sleep kick: trigger after 4 consecutive polls (20 s), cooldown 5 min
-	if sleepThresh > 0 && arConsecSleep >= 4 && now.Sub(arLastSleep) > 5*time.Minute {
+	// Display sleep kick: trigger after 3 consecutive polls (15 s), cooldown 3 min
+	if sleepThresh > 0 && arConsecSleep >= 3 && now.Sub(arLastSleep) > 3*time.Minute {
 		arLastSleep = now
 		arConsecSleep = 0
 		dbgf("autoRelief: display sleep kick (VRAM %d%%)", pct)
