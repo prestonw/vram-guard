@@ -61,12 +61,8 @@ var foregroundTracker = &ForegroundTracker{
 }
 
 // getForegroundApp returns the PID and name of the frontmost application.
-// Uses lsappinfo (no root required) as the primary source.
-//
-// lsappinfo front output format:
-//   ASN:0x0-48048:
-//   ---
-//   "pid"=563
+// Uses AppleScript via osascript (no root required) as the primary source,
+// since lsappinfo front only returns an ASN without a PID on this OS version.
 func (ft *ForegroundTracker) getForegroundApp() (int, string) {
 	now := time.Now()
 	ft.mu.Lock()
@@ -76,39 +72,30 @@ func (ft *ForegroundTracker) getForegroundApp() (int, string) {
 	}
 	ft.mu.Unlock()
 
-	out, err := exec.Command("lsappinfo", "front").Output()
+	// Get frontmost app name via AppleScript
+	out, err := exec.Command("osascript", "-e", `tell application "System Events" to get name of first process whose frontmost is true`).Output()
 	if err != nil {
 		return 0, ""
 	}
+	name := strings.TrimSpace(string(out))
+	if name == "" {
+		return 0, ""
+	}
 
-	// Parse PID from "pid"=563 line
-	text := string(out)
+	// Try to resolve PID via lsappinfo info -app <name> pid
 	pid := 0
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, `"pid"=`) {
-			pidStr := strings.TrimPrefix(line, `"pid"=`)
-			pidStr = strings.Trim(pidStr, `" `)
+	pidOut, err := exec.Command("lsappinfo", "info", "-app", name, "pid").Output()
+	if err == nil {
+		pidText := strings.TrimSpace(string(pidOut))
+		// Format: "pid"=563 or pid="1234"
+		if strings.Contains(pidText, `"pid"=`) {
+			pidStr := strings.SplitN(pidText, `"pid"=`, 2)[1]
+			pidStr = strings.Trim(pidStr, `" \n`)
 			pid, _ = strconv.Atoi(pidStr)
-			break
-		}
-	}
-	if pid == 0 {
-		return 0, ""
-	}
-
-	// Get app name from lsappinfo info -pid
-	pidOut, err := exec.Command("lsappinfo", "info", "-pid", strconv.Itoa(pid)).Output()
-	if err != nil {
-		return pid, ""
-	}
-	pidText := strings.TrimSpace(string(pidOut))
-	// Output starts with: "Firefox" ASN:0x0-1a01a:
-	name := ""
-	if strings.HasPrefix(pidText, `"`) {
-		end := strings.Index(pidText[1:], `"`)
-		if end > 0 {
-			name = pidText[1 : end+1]
+		} else if strings.Contains(pidText, `pid="`) {
+			pidStr := strings.SplitN(pidText, `pid="`, 2)[1]
+			pidStr = strings.Trim(pidStr, `" \n`)
+			pid, _ = strconv.Atoi(pidStr)
 		}
 	}
 
