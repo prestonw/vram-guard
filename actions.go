@@ -88,7 +88,11 @@ func showGPUInfo() {
 }
 
 // osNotify sends a macOS notification banner.
+// No-op when notifications are globally muted.
 func osNotify(title, message string) {
+	if notificationsMuted.Load() {
+		return
+	}
 	script := fmt.Sprintf(
 		`display notification "%s" with title "%s"`,
 		strings.ReplaceAll(message, `"`, `\"`),

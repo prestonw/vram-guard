@@ -69,6 +69,11 @@ func onReady() {
 	// Auto-kill — opt-in, kills top VRAM consumer at 95%
 	mAutoKill := systray.AddMenuItem(autoKillLabel(), "Opt-in: auto-kill top consumer when VRAM >= 95%")
 
+	// Notifications — global mute toggle
+	notificationsMuted.Store(loadNotificationsMuted())
+	mNotifications := systray.AddMenuItem(notificationsMutedLabel(), "Toggle all VRAM Guard notifications on/off")
+	systray.AddSeparator()
+
 	// RAM disk — cache volatile data in system RAM to speed up SSD access
 	mRamDisk := systray.AddMenuItem(ramDiskStateLabel(), "Create or remove a 2 GB RAM disk for volatile caches")
 	systray.AddSeparator()
@@ -103,10 +108,10 @@ func onReady() {
 	}
 
 	// Start main poll loop
-	go pollLoop(mStats, procItems, mForeground, mAutoKill, mRamDisk)
+	go pollLoop(mStats, procItems, mForeground, mAutoKill, mRamDisk, mNotifications)
 
 	// Start click handler
-	go handleClicks(procItems, mSleep, mReload, mRestart, mAutoRelief, mAutoKill, mRamDisk, mInfo, mDebugOn, mDebugLog, mDebugOff, mAbout, mLoginItem, mUninstall, mQuit)
+	go handleClicks(procItems, mSleep, mReload, mRestart, mAutoRelief, mAutoKill, mRamDisk, mNotifications, mInfo, mDebugOn, mDebugLog, mDebugOff, mAbout, mLoginItem, mUninstall, mQuit)
 }
 
 // foregroundTrackLoop polls the frontmost app every 2 seconds and updates the menu.
@@ -139,7 +144,7 @@ func foregroundTrackLoop(mForeground *systray.MenuItem) {
 	}
 }
 
-func pollLoop(mStats *systray.MenuItem, procItems []*systray.MenuItem, mForeground *systray.MenuItem, mAutoKill *systray.MenuItem, mRamDisk *systray.MenuItem) {
+func pollLoop(mStats *systray.MenuItem, procItems []*systray.MenuItem, mForeground *systray.MenuItem, mAutoKill *systray.MenuItem, mRamDisk *systray.MenuItem, mNotifications *systray.MenuItem) {
 	update := func() {
 		stats, err := getVRAMStats()
 		if err != nil {
@@ -175,6 +180,8 @@ func pollLoop(mStats *systray.MenuItem, procItems []*systray.MenuItem, mForegrou
 
 			// Update RAM disk menu label to reflect current mount state
 			mRamDisk.SetTitle(ramDiskStateLabel())
+			// Update notifications mute label
+			mNotifications.SetTitle(notificationsMutedLabel())
 			// Update auto-kill menu label if state changed
 			mAutoKill.SetTitle(autoKillLabel())
 
@@ -203,7 +210,7 @@ func pollLoop(mStats *systray.MenuItem, procItems []*systray.MenuItem, mForegrou
 	}
 }
 
-func handleClicks(procItems []*systray.MenuItem, mSleep, mReload, mRestart, mAutoRelief, mAutoKill, mRamDisk, mInfo, mDebugOn, mDebugLog, mDebugOff, mAbout, mLoginItem, mUninstall, mQuit *systray.MenuItem) {
+func handleClicks(procItems []*systray.MenuItem, mSleep, mReload, mRestart, mAutoRelief, mAutoKill, mRamDisk, mNotifications, mInfo, mDebugOn, mDebugLog, mDebugOff, mAbout, mLoginItem, mUninstall, mQuit *systray.MenuItem) {
 	for {
 		select {
 		case <-procItems[0].ClickedCh:
@@ -232,6 +239,15 @@ func handleClicks(procItems []*systray.MenuItem, mSleep, mReload, mRestart, mAut
 				state = "on"
 			}
 			go osNotify("VRAM Guard", "Auto-Kill Top Consumer: "+state)
+		case <-mNotifications.ClickedCh:
+			toggleNotifications()
+			mNotifications.SetTitle(notificationsMutedLabel())
+			state := "off"
+			if notificationsMuted.Load() {
+				state = "on"
+			}
+			// This notify is the last one before mute takes effect, or confirms unmute
+			go mutedOsNotify("VRAM Guard", "Notifications: "+state)
 		case <-mRamDisk.ClickedCh:
 			if ramDiskMounted() {
 				if err := removeRamDisk(); err != nil {
