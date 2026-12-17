@@ -13,10 +13,29 @@ import (
 )
 
 // Package-level process cache shared with main.go's pollLoop.
+// Also tracks the last-known top VRAM consumer app for app-aware eviction.
 var (
 	currentProcs   []ProcessInfo
 	currentProcsMu sync.Mutex
+	topConsumerApp string // name of the highest-RSS app from the last poll
 )
+
+// GetTopConsumerApp returns the name of the app with the highest RSS —
+// the best available proxy for the top VRAM consumer without root.
+func GetTopConsumerApp() string {
+	currentProcsMu.Lock()
+	defer currentProcsMu.Unlock()
+	return topConsumerApp
+}
+
+// setTopConsumerApp updates the tracked top consumer from the latest poll.
+func setTopConsumerApp(procs []ProcessInfo) {
+	currentProcsMu.Lock()
+	defer currentProcsMu.Unlock()
+	if len(procs) > 0 {
+		topConsumerApp = procs[0].Name
+	}
+}
 
 // ProcessInfo holds per-process resident memory, used as a VRAM consumption proxy.
 type ProcessInfo struct {

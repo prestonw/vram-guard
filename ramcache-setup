@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# ramcache-setup — create a RAM disk and migrate volatile caches/temp to it
+# Safe for user-space caches only. Contents are lost on reboot (by design).
+#
+# Usage:
+#   sudo ./ramcache-setup create   # create 2 GB RAM disk, migrate caches
+#   sudo ./ramcache-setup remove   # teardown, restore symlinks to disk
+#   sudo ./ramcache-setup status   # show current state
+
+set -euo pipefail
+
+RAMDISK_NAME="RamCache"
+RAMDISK_MOUNT="/Volumes/${RAMDISK_NAME}"
+RAMDISK_SIZE_SECTORS=4194304   # 2 GB (512-byte sectors)
+PLIST_DIR="$HOME/Library/LaunchAgents"
+PLIST_NAME="com.prestonw.ramcache.plist"
+PLIST_PATH="${PLIST_DIR}/${PLIST_NAME}"
+
+# Directories to migrate to RAM disk (user-space, volatile, safe to lose)
+CACHE_TARGETS=(
+  "$HOME/Library/Caches/com.operasoftware.Opera"
+  "$HOME/Library/Caches/go-build"
+  "$HOME/Library/Caches/com.apple.remindd"
+)
+
+log() { echo "[ramcache] $*"; }
+
+have_ramdisk() {
+  diskutil info "${RAMDISK_MOUNT}" >/dev/null 2>&1
+}
+
+create_ramdisk() {
+  if have_ramdisk; then
+    log "RAM disk already mounted at ${RAMDISK_MOUNT}"
+    return 0
+  fi
+
+  log "Creating ${RAMDISK_NAME} RAM disk (2 GB)..."
+  DEV=$(hdiutil attach -nomount ram://${RAMDISK_SIZE_SECTORS} 2>/dev/null | awk 'NR==1{print $1}')
+  if [ -z "${DEV}" ]; then
+    log "ERROR: failed to attach RAM disk"
+    exit 1
+  fi
+  diskutil eraseVolume HFS+ "${RAMDISK_NAME}" "${DEV}" >/dev/null 2>&1
+  if [ ! -d "${RAMDISK_MOUNT}" ]; then
+    log "ERROR: RAM disk mount point not found"
+    exit 1
+  fi
+  log "RAM disk mounted at ${RAMDISK_MOUNT}"
+
+  log "Migrating caches to RAM disk..."
+  for target in "${CACHE_TARGETS[@]}"; do
+    if [ -e "${target}" ]; then
+      # Move existing cache to RAM disk, symlink back
+      mv "${target}" "${RAMDISK_MOUNT}/$(basename "${target}")" 2>/dev/null || true
+      ln -s "${RAMDISK_MOUNT}/$(basename "${target}")" "${target}"
+      log "  migrated ${target}"
+    fi
+  done
+
+  # Also move go-build's GOCACHE if set
+  if [ -n "${GOCACHE:-}" ] && [ -d "${GOCACHE}" ]; then
+    mv "${GOCACHE}" "${RAMDISK_MOUNT}/go-build" 2>/dev/null || true
+    ln -s "${RAMDISK_MOUNT}/go-build" "${GOCACHE}"
+    log "  migrated GOCACHE ${GOCACHE}"
+  fi
+
+  log "Done. RAM disk active with migrated caches."
+}
+
+remove_ramdisk() {
+  if ! have_ramdisk; then
+    log "No RAM disk mounted."
+    return 0
+  fi
+
+  log "Removing symlinks and restoring caches to disk..."
+  for target in "${CACHE_TARGETS[@]}"; do
+    if [ -L "${target}" ]; then
+      rm "${target}"
+      # Move data back from RAM disk if it still exists
+      ramcopy="${RAMDISK_MOUNT}/$(basename "${target}")"
+      if [ -d "${ramcopy}" ]; then
+        mv "${ramcopy}" "${target}"
+        log "  restored ${target}"
+      fi
+    fi
+  done
+
+  if [ -n "${GOCACHE:-}" ] && [ -L "${GOCACHE}" ]; then
+    rm "${GOCACHE}"
+    ramcopy="${RAMDISK_MOUNT}/go-build"
+    if [ -d "${ramcopy}" ]; then
+      mv "${ramcopy}" "${GOCACHE}"
+      log "  restored GOCACHE ${GOCACHE}"
+    fi
+  fi
+
+  log "Ejecting RAM disk..."
+  diskutil eject "${RAMDISK_MOUNT}" >/dev/null 2>&1 || true
+  log "Done."
+}
+
+status() {
+  if have_ramdisk; then
+    log "RAM disk: mounted at ${RAMDISK_MOUNT}"
+    df -h "${RAMDISK_MOUNT}" 2>/dev/null | tail -1
+  else
+    log "RAM disk: not mounted"
+  fi
+  for target in "${CACHE_TARGETS[@]}"; do
+    if [ -L "${target}" ]; then
+      log "  symlink: ${target} -> $(readlink "${target}")"
+    elif [ -e "${target}" ]; then
+      log "  on-disk: ${target}"
+    else
+      log "  absent:  ${target}"
+    fi
+  done
+}
+
+install_launchagent() {
+  mkdir -p "${PLIST_DIR}"
+  cat > "${PLIST_PATH}" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.prestonw.ramcache</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$0</string>
+    <string>create</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+</dict>
+</plist>
+PLIST
+  launchctl load "${PLIST_PATH}" 2>/dev/null || true
+  log "LaunchAgent installed: ${PLIST_PATH}"
+}
+
+case "${1:-}" in
+  create)   create_ramdisk ;;
+  remove)   remove_ramdisk ;;
+  status)   status ;;
+  install)  install_launchagent ;;
+  *)
+    echo "Usage: $0 {create|remove|status|install}"
+    exit 1
+    ;;
+esac

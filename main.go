@@ -4,7 +4,8 @@
 //
 // Build:
 //   go mod tidy
-//   go build -o vram-guard .#   ./vram-guard
+//   go build -o vram-guard .
+//   ./vram-guard
 //
 // To run without a Dock icon (proper menu-bar-only app), wrap in an .app bundle:
 //   mkdir -p VRAMGuard.app/Contents/MacOS
@@ -100,26 +101,31 @@ func onReady() {
 }
 
 // foregroundTrackLoop polls the frontmost app every 2 seconds and updates the menu.
-// When an app goes background after being foreground, it hints eviction via purge
-// if VRAM is above the Gentle threshold — freeing orphaned buffers from the backgrounded app.
+// When the top VRAM consumer app goes background, it proactively pushes its VRAM
+// to system RAM via purge — evicting orphaned buffers from the backgrounded app.
 func foregroundTrackLoop(mForeground *systray.MenuItem) {
 	lastPID := 0
+	lastName := ""
 	for {
 		pid, name := foregroundTracker.getForegroundApp()
 		if pid != lastPID && lastPID > 0 {
-			// App switch detected — the previous app went background
-			// If VRAM is high, suggest purge to evict its orphaned buffers
-			stats, err := getVRAMStats()
-			if err == nil && stats.Percent >= 70 {
-				dbgf("foregroundTrack: app switch, VRAM %d%%, hinting eviction", stats.Percent)
-				go osNotify("VRAM Guard", name+" moved to background — VRAM "+fmt.Sprintf("%d%%", stats.Percent)+", consider purge")
-				go purgeInactive()
+			// App switch detected — the previous app (lastName) went background
+			// If the previous app was the top VRAM consumer, push its VRAM to system RAM
+			topConsumer := GetTopConsumerApp()
+			if lastName == topConsumer || lastName == "" {
+				stats, err := getVRAMStats()
+				if err == nil && stats.Percent >= 60 {
+					dbgf("foregroundTrack: top consumer %s went background, VRAM %d%%, pushing to system RAM", lastName, stats.Percent)
+					go osNotify("VRAM Guard", lastName+" moved to background — pushing VRAM to system RAM ("+fmt.Sprintf("%d%%", stats.Percent)+")")
+					go purgeInactive()
+				}
 			}
 		}
 		if pid > 0 {
 			mForeground.SetTitle(fmt.Sprintf("Foreground: %s", truncateName(name, 25)))
 		}
 		lastPID = pid
+		lastName = name
 		time.Sleep(2 * time.Second)
 	}
 }
@@ -150,6 +156,8 @@ func pollLoop(mStats *systray.MenuItem, procItems []*systray.MenuItem, mForegrou
 			// Auto-relief with foreground context
 			_, _ = foregroundTracker.getForegroundApp()
 			procs := getTopProcesses(maxProcSlots)
+			setTopConsumerApp(procs)
+
 			topProc := ProcessInfo{PID: 0, Name: ""}
 			if len(procs) > 0 {
 				topProc = procs[0]
